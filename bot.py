@@ -60,12 +60,14 @@ def load_data():
             event.setdefault("thread_name", "Event Registration")
             event.setdefault("participant_message_id", None)
             event.setdefault("is_open", True)
+            event.setdefault("max_slots", event.pop("slot_limit", None))
             event.setdefault("registrations", [])
             for record in event["registrations"]:
                 # Records from the previous V2 bot were automatically accepted.
                 # Preserve their previous meaning instead of making them pending.
                 record.setdefault("status", "approved")
                 record.setdefault("review_message_id", None)
+                record.setdefault("status_message_id", None)
                 record.setdefault("reviewed_by", None)
                 record.setdefault("reviewed_at", None)
                 record.setdefault("attachments", [])
@@ -76,6 +78,7 @@ def load_data():
         old_records = saved.get("registrations", [])
         for record in old_records:
             record.setdefault("status", "approved")
+            record.setdefault("status_message_id", None)
         return {
             "events": {},
             "legacy_registrations": old_records,
@@ -100,10 +103,35 @@ def save_data():
 
 
 def get_active_registrations(event_data):
+    """Pending + approved registrations reserve an event slot."""
     return [
         item for item in event_data.get("registrations", [])
         if item.get("status", "approved") in {"pending", "approved"}
     ]
+
+
+def get_approved_registrations(event_data):
+    return [
+        item for item in event_data.get("registrations", [])
+        if item.get("status") == "approved"
+    ]
+
+
+def slots_reserved(event_data):
+    return len(get_active_registrations(event_data))
+
+
+def is_event_full(event_data):
+    limit = event_data.get("max_slots")
+    return limit is not None and slots_reserved(event_data) >= int(limit)
+
+
+def registration_state_label(event_data):
+    if not event_data.get("is_open", True):
+        return "🔒 REGISTRATION CLOSED"
+    if is_event_full(event_data):
+        return "🔴 SLOT FULL"
+    return "🟢 REGISTRATION OPEN"
 
 
 def find_registration_by_review_message(message_id):
@@ -180,6 +208,72 @@ async def safe_send_dm(user_id: int, message: str):
         await user.send(message)
     except (discord.Forbidden, discord.HTTPException, discord.NotFound):
         print(f"Tidak dapat mengirim DM ke user {user_id}.")
+
+
+async def update_registration_status_reply(thread_id: int, record, event_name: str):
+    """Edit the bot's original pending-status reply after an admin decision.
+
+    For registrations imported from old thread history, no original status reply
+    exists; in that case, create one as a reply to the original form.
+    """
+    status = record.get("status", "pending")
+    driver_name = discord.utils.escape_markdown(record.get("name", "Driver"))
+    event_name = discord.utils.escape_markdown(event_name or "event")
+
+    if status == "approved":
+        content = (
+            f"✅ **REGISTRASI DISETUJUI ADMIN**\n"
+            f"Status: **DITERIMA**\n"
+            f"Selamat, **{driver_name}**! Registrasi kamu untuk **{event_name}** "
+            "sudah disetujui dan masuk daftar resmi peserta."
+        )
+    elif status == "rejected":
+        content = (
+            f"❌ **REGISTRASI DITOLAK ADMIN**\n"
+            f"Status: **DITOLAK**\n"
+            f"Registrasi **{driver_name}** untuk **{event_name}** belum disetujui. "
+            "Silakan hubungi admin event jika membutuhkan penjelasan."
+        )
+    elif status == "removed":
+        content = (
+            f"➖ **STATUS REGISTRASI DIPERBARUI**\n"
+            f"Status: **DIKELUARKAN DARI DAFTAR PESERTA**\n"
+            f"Registrasi **{driver_name}** untuk **{event_name}** telah dikeluarkan oleh admin."
+        )
+    elif status == "deleted":
+        content = (
+            f"🗑️ **REGISTRASI TIDAK AKTIF**\n"
+            "Status: **PESAN FORMULIR DIHAPUS**\n"
+            f"Data **{driver_name}** tidak lagi dihitung sebagai peserta aktif di **{event_name}**."
+        )
+    else:
+        return
+
+    try:
+        thread = await bot.fetch_channel(int(thread_id))
+        status_message_id = record.get("status_message_id")
+        status_message = None
+        if status_message_id:
+            try:
+                status_message = await thread.fetch_message(int(status_message_id))
+            except discord.NotFound:
+                status_message = None
+
+        if status_message:
+            await status_message.edit(content=content, embed=None, view=None)
+            return
+
+        source_message_id = record.get("source_message_id")
+        if source_message_id:
+            try:
+                source_message = await thread.fetch_message(int(source_message_id))
+                new_reply = await source_message.reply(content, mention_author=False)
+                record["status_message_id"] = str(new_reply.id)
+                save_data()
+            except discord.NotFound:
+                print(f"Pesan formulir {source_message_id} tidak ditemukan; status reply tidak dibuat.")
+    except (discord.Forbidden, discord.HTTPException, discord.NotFound, TypeError, ValueError) as exc:
+        print(f"Gagal memperbarui reply status registrasi: {exc}")
 
 
 # ==========================================================
@@ -328,7 +422,16 @@ class RegistrationApprovalView(discord.ui.View):
             driver_name = record["name"]
             event_name = event_data.get("thread_name", "event")
 
-        await interaction.response.edit_message(embed=make_review_embed(record), view=None)
+        if new_status == "approved":
+            review_content = "✅ **REGISTRASI DISETUJUI ADMIN**"
+        else:
+            review_content = "❌ **REGISTRASI DITOLAK ADMIN**"
+        await interaction.response.edit_message(
+            content=review_content,
+            embed=make_review_embed(record),
+            view=None,
+        )
+        await update_registration_status_reply(int(thread_id), record, event_name)
         try:
             await update_participant_list(int(thread_id))
         except (discord.Forbidden, discord.HTTPException, TypeError) as exc:
@@ -376,9 +479,12 @@ async def update_participant_list(thread_id: int):
 
     channel = await get_participant_channel()
     approved = sorted(
-        [item for item in event_data.get("registrations", []) if item.get("status") == "approved"],
+        get_approved_registrations(event_data),
         key=lambda item: item.get("created_at", ""),
     )
+    reserved_count = slots_reserved(event_data)
+    max_slots = event_data.get("max_slots")
+    slot_text = f"{reserved_count}/{max_slots}" if max_slots is not None else f"{reserved_count}/Unlimited"
 
     blocks = []
     for index, record in enumerate(approved, 1):
@@ -398,7 +504,7 @@ async def update_participant_list(thread_id: int):
 
     description = "\n\n".join(blocks) if blocks else "Belum ada peserta yang disetujui admin."
     event_title = str(event_data.get("thread_name") or "Event Registration")
-    event_state = "🟢 REGISTRATION OPEN" if event_data.get("is_open", True) else "🔒 REGISTRATION CLOSED"
+    event_state = registration_state_label(event_data)
 
     embed = discord.Embed(
         title=f"🏁 {event_title}"[:256],
@@ -406,6 +512,7 @@ async def update_participant_list(thread_id: int):
         color=discord.Color.gold(),
     )
     embed.add_field(name="TOTAL APPROVED", value=str(len(approved)), inline=True)
+    embed.add_field(name="SLOTS RESERVED", value=slot_text, inline=True)
     embed.add_field(name="REGISTRATION", value=event_state, inline=True)
     embed.set_footer(text="Speed Demons Community • Official Participants")
 
@@ -471,9 +578,10 @@ async def disable_review_card(thread_id: int, record):
 
 async def notify(message, content):
     try:
-        await message.reply(content, mention_author=False)
+        return await message.reply(content, mention_author=False)
     except (discord.Forbidden, discord.HTTPException):
         print("Tidak dapat membalas pesan registrasi.")
+        return None
 
 
 async def process_registration(message, *, create_review=True, notify_user=True):
@@ -510,6 +618,7 @@ async def process_registration(message, *, create_review=True, notify_user=True)
         return "invalid"
 
     rejection = None
+    rejection_code = "rejected"
     record = None
     async with data_lock:
         event_data = data["events"].get(event_key)
@@ -524,6 +633,13 @@ async def process_registration(message, *, create_review=True, notify_user=True)
             rejection = "Akun Discord kamu sudah memiliki pendaftaran aktif untuk event ini. Hubungi admin jika perlu mengubah data."
         elif any(str(item.get("number")) == number for item in active_records):
             rejection = f"Nomor driver **#{number}** sedang digunakan pada event ini. Silakan pilih nomor lain."
+        elif is_event_full(event_data):
+            limit = event_data.get("max_slots")
+            rejection_code = "full"
+            rejection = (
+                f"🔒 Slot **{event_data.get('thread_name', 'event')}** sudah penuh "
+                f"({slots_reserved(event_data)}/{limit}). Pendaftaran baru belum dapat diterima."
+            )
         else:
             record = {
                 "source_message_id": str(message.id),
@@ -535,6 +651,7 @@ async def process_registration(message, *, create_review=True, notify_user=True)
                 "created_at": message.created_at.isoformat(),
                 "status": "pending",
                 "review_message_id": None,
+                "status_message_id": None,
                 "reviewed_by": None,
                 "reviewed_at": None,
                 "rejection_note": None,
@@ -547,7 +664,28 @@ async def process_registration(message, *, create_review=True, notify_user=True)
     if rejection:
         if notify_user:
             await notify(message, "❌ " + rejection)
-        return "rejected"
+        return rejection_code
+
+    # Send the pending-status reply first and remember its ID. The approval
+    # card is sent afterwards, so an admin cannot approve before this ID exists.
+    if notify_user:
+        try:
+            await message.add_reaction("🕒")
+        except discord.HTTPException:
+            pass
+        status_message = await notify(
+            message,
+            "✅ **Formulir berhasil diterima sistem.**\n"
+            "Status pendaftaran: **MENUNGGU PERSETUJUAN ADMIN**.\n"
+            "Peserta baru masuk daftar resmi setelah admin menekan tombol Accept.",
+        )
+        if status_message is not None:
+            async with data_lock:
+                for stored in data["events"].get(event_key, {}).get("registrations", []):
+                    if str(stored.get("source_message_id")) == str(message.id):
+                        stored["status_message_id"] = str(status_message.id)
+                        save_data()
+                        break
 
     if create_review and record is not None:
         try:
@@ -555,17 +693,12 @@ async def process_registration(message, *, create_review=True, notify_user=True)
         except (discord.Forbidden, discord.HTTPException) as exc:
             print(f"Gagal membuat kartu review untuk pesan {message.id}: {exc}")
 
-    if notify_user:
-        try:
-            await message.add_reaction("🕒")
-        except discord.HTTPException:
-            pass
-        await notify(
-            message,
-            "✅ **Formulir berhasil diterima sistem.**\n"
-            "Status pendaftaran: **MENUNGGU PERSETUJUAN ADMIN**.\n"
-            "Peserta baru masuk daftar resmi setelah admin menekan tombol Accept.",
-        )
+    # Pending registrations reserve a slot; keep the participant card's slot
+    # counter accurate even before approval.
+    try:
+        await update_participant_list(int(event_key))
+    except (discord.Forbidden, discord.HTTPException, TypeError) as exc:
+        print(f"Gagal memperbarui hitungan slot event: {exc}")
 
     return "pending"
 
@@ -575,11 +708,24 @@ async def process_registration(message, *, create_review=True, notify_user=True)
 # ==========================================================
 
 @tree.command(name="participant", description="Aktifkan daftar peserta dari thread registrasi.")
-@app_commands.describe(thread_id="ID thread pada channel event registration (Copy Channel ID).")
+@app_commands.describe(
+    thread_id="ID thread pada channel event registration (Copy Channel ID).",
+    max_slots="Batas maksimal peserta (1-500). Kosongkan untuk tanpa batas.",
+)
 @app_commands.guild_only()
 @app_commands.checks.has_permissions(manage_guild=True)
-async def participant_command(interaction: discord.Interaction, thread_id: str):
+async def participant_command(
+    interaction: discord.Interaction,
+    thread_id: str,
+    max_slots: Optional[int] = None,
+):
     await interaction.response.defer(ephemeral=True, thinking=True)
+    if max_slots is not None and (max_slots < 1 or max_slots > 500):
+        await interaction.followup.send(
+            "Maximum Slot harus antara 1 sampai 500. Gunakan /participant-slots dengan nilai 0 untuk tanpa batas.",
+            ephemeral=True,
+        )
+        return
     try:
         thread = await fetch_registration_thread(thread_id)
     except ValueError as exc:
@@ -604,15 +750,20 @@ async def participant_command(interaction: discord.Interaction, thread_id: str):
                 "thread_name": thread.name,
                 "participant_message_id": None,
                 "is_open": True,
+                "max_slots": None,
                 "registrations": [],
             },
         )
         event_data.setdefault("is_open", True)
+        event_data.setdefault("max_slots", None)
         event_data["thread_name"] = thread.name
+        if max_slots is not None:
+            event_data["max_slots"] = max_slots
         save_data()
 
     imported = 0
     invalid = 0
+    full_skipped = 0
     history_warning = None
     try:
         previous_messages = [
@@ -629,6 +780,8 @@ async def participant_command(interaction: discord.Interaction, thread_id: str):
                 imported += 1
             elif result == "invalid":
                 invalid += 1
+            elif result == "full":
+                full_skipped += 1
     except discord.Forbidden:
         history_warning = "Bot tidak dapat membaca riwayat thread. Periksa izin Read Message History dan akses ke thread."
     except discord.HTTPException as exc:
@@ -647,19 +800,58 @@ async def participant_command(interaction: discord.Interaction, thread_id: str):
     event_data = data["events"][event_key]
     pending_count = sum(1 for item in event_data["registrations"] if item.get("status") == "pending")
     approved_count = sum(1 for item in event_data["registrations"] if item.get("status") == "approved")
+    reserved_count = slots_reserved(event_data)
+    limit = event_data.get("max_slots")
+    slot_summary = f"{reserved_count}/{limit}" if limit is not None else f"{reserved_count}/Unlimited"
     response = (
         f"✅ Daftar **{thread.name}** berhasil diaktifkan/diperbarui.\n"
         f"Form lama yang masuk antrean approval: **{imported}**\n"
         f"Kartu review yang dibuat ulang: **{recreated}**\n"
         f"Menunggu approval: **{pending_count}**\n"
         f"Peserta disetujui: **{approved_count}**\n"
-        f"Status pendaftaran: **{'OPEN' if event_data.get('is_open', True) else 'CLOSED'}**"
+        f"Slot terpakai (pending + approved): **{slot_summary}**\n"
+        f"Status pendaftaran: **{registration_state_label(event_data)}**"
     )
     if invalid:
         response += f"\nForm tidak lengkap yang dilewati: **{invalid}**"
+    if full_skipped:
+        response += f"\nForm yang dilewati karena slot penuh: **{full_skipped}**"
     if history_warning:
         response += f"\n\n⚠️ {history_warning}"
     await interaction.followup.send(response, ephemeral=True)
+
+
+@tree.command(name="participant-slots", description="Atur Maximum Slot untuk satu event.")
+@app_commands.describe(
+    thread_id="ID thread event yang sudah diaktifkan.",
+    max_slots="Jumlah maksimum peserta. Isi 0 untuk tanpa batas.",
+)
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(manage_guild=True)
+async def participant_slots(interaction: discord.Interaction, thread_id: str, max_slots: int):
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    event_data = data["events"].get(thread_id)
+    if event_data is None:
+        await interaction.followup.send("Event belum diaktifkan. Jalankan /participant terlebih dahulu.", ephemeral=True)
+        return
+    if max_slots < 0 or max_slots > 500:
+        await interaction.followup.send("Maximum Slot harus 0 sampai 500. Angka 0 berarti tanpa batas.", ephemeral=True)
+        return
+
+    new_limit = None if max_slots == 0 else max_slots
+    async with data_lock:
+        event_data["max_slots"] = new_limit
+        save_data()
+
+    await update_participant_list(int(thread_id))
+    reserved = slots_reserved(event_data)
+    limit_text = "Tanpa batas" if new_limit is None else str(new_limit)
+    warning = "\n⚠️ Jumlah pending + approved saat ini melebihi batas baru." if new_limit is not None and reserved > new_limit else ""
+    await interaction.followup.send(
+        f"✅ Maximum Slot untuk **{event_data.get('thread_name', 'event')}** diatur menjadi **{limit_text}**.\n"
+        f"Slot terpakai (pending + approved): **{reserved}/{limit_text if new_limit is not None else 'Unlimited'}**.{warning}",
+        ephemeral=True,
+    )
 
 
 @tree.command(name="registration-close", description="Tutup pendaftaran untuk satu thread event.")
@@ -746,6 +938,7 @@ async def participant_remove(interaction: discord.Interaction, thread_id: str, d
         record["reviewed_at"] = utc_now()
         save_data()
     await disable_review_card(int(thread_id), record)
+    await update_registration_status_reply(int(thread_id), record, event_data.get("thread_name", "event"))
     await update_participant_list(int(thread_id))
     await interaction.followup.send(
         f"✅ Driver **{record['name']}** (#{record['number']}) dikeluarkan dari daftar event. Data riwayat tetap disimpan.",
@@ -874,6 +1067,10 @@ async def on_raw_message_delete(payload):
             save_data()
 
     if changed:
+        for record in event_data.get("registrations", []):
+            if str(record.get("source_message_id")) == message_key and record.get("status") == "deleted":
+                await update_registration_status_reply(int(event_key), record, event_data.get("thread_name", "event"))
+                break
         try:
             await update_participant_list(int(event_key))
         except (discord.Forbidden, discord.HTTPException, TypeError) as exc:
